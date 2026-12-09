@@ -579,21 +579,52 @@ class SqlAlchemyRepo:
         return None
 
     async def save_ahgora_employees_batch(self, employees: List[dict]) -> None:
-        """Performs a merge (upsert) for a batch of Ahgora employees"""
+        """Upserts a batch of Ahgora employees. Only the fields present in each dict are
+        written: saving what a task changed keeps the rest (location, scale...)."""
+        now = datetime.now()
+        saved: dict[str, AhgoraEmployeeModel] = {}
         for emp_dict in employees:
-            db_emp = AhgoraEmployeeModel(
-                id=emp_dict.get("id"),
-                name=emp_dict.get("name"),
-                position=emp_dict.get("position"),
-                scale=emp_dict.get("scale"),
-                department=emp_dict.get("department"),
-                location=emp_dict.get("location"),
-                admission_date=self._parse_date(emp_dict.get("admission_date")),
-                dismissal_date=self._parse_date(emp_dict.get("dismissal_date")),
-                last_synced_at=datetime.now(),
+            emp_id = emp_dict.get("id")
+            values = {
+                field: emp_dict[field]
+                for field in ("name", "position", "scale", "department", "location")
+                if field in emp_dict
+            }
+            for field in ("admission_date", "dismissal_date"):
+                if field in emp_dict:
+                    values[field] = self._parse_date(emp_dict[field])
+
+            db_emp = saved.get(emp_id) or await self.session.get(
+                AhgoraEmployeeModel, emp_id
             )
-            await self.session.merge(db_emp)
+            if db_emp is None:
+                db_emp = AhgoraEmployeeModel(id=emp_id, **values)
+                self.session.add(db_emp)
+            else:
+                for field, value in values.items():
+                    setattr(db_emp, field, value)
+            db_emp.last_synced_at = now
+            saved[emp_id] = db_emp
         await self.session.commit()
+
+    async def get_last_employee_task_at(self) -> Optional[datetime]:
+        """When an add, update or removal of an employee last finished, failed or not:
+        either may have changed Ahgora."""
+        result = await self.session.execute(
+            select(func.max(AutomationTaskModel.finished_at)).where(
+                AutomationTaskModel.type.in_(
+                    [
+                        AutomationTaskType.ADD_EMPLOYEE,
+                        AutomationTaskType.UPDATE_EMPLOYEE,
+                        AutomationTaskType.REMOVE_EMPLOYEE,
+                    ]
+                ),
+                AutomationTaskModel.status.in_(
+                    [AutomationTaskStatus.SUCCESS, AutomationTaskStatus.FAILED]
+                ),
+            )
+        )
+        return result.scalar_one_or_none()
 
     async def cleanup_stuck_executions(self) -> None:
         """

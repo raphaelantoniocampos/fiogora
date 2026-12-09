@@ -72,7 +72,7 @@ def _robot():
         "_log",
         "send_keys",
         "click_element",
-        "_set_autocomplete_select",
+        "_select_option",
     ):
         setattr(browser, method, MagicMock())
     browser._update_location_multiselect = MagicMock(return_value=True)
