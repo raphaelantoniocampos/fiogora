@@ -13,6 +13,12 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 from app.core.settings import settings
 from app.infrastructure.automation.web.base_browser import BaseBrowser
+from app.services.ahgora_matching import (
+    NotInAhgora,
+    load_department_locations,
+    pick_option,
+    plan_location_clicks,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -322,7 +328,13 @@ class AhgoraBrowser(BaseBrowser):
 
         department = str(payload.get("department", ""))
         if department:
-            self._set_autocomplete_select("dados-departamento", department)
+            try:
+                self._select_option(
+                    "dados-departamento",
+                    settings.EXCEPTIONS_AND_TYPOS.get(department, department),
+                )
+            except NotInAhgora as e:
+                self._log("WARNING", f"Departamento {e}")
             try:
                 self._update_location_multiselect(department)
             except Exception as e:
@@ -360,6 +372,9 @@ class AhgoraBrowser(BaseBrowser):
 
             has_changes = False
             change_logs = []
+            # Changes that could not be applied: the others are saved, then the task fails
+            # with these, instead of passing as done and being created again by every sync
+            problems = []
 
             if payload.get("name_expected_norm") != payload.get("name_actual_norm"):
                 if payload.get("name_expected"):
@@ -375,13 +390,14 @@ class AhgoraBrowser(BaseBrowser):
                 "position_actual_norm"
             ):
                 if payload.get("position_expected"):
-                    self._set_autocomplete_select(
-                        "dados.cargo", payload["position_expected"]
-                    )
-                    has_changes = True
-                    change_logs.append(
-                        f"Cargo alterado: {payload.get('position_actual')} → {payload.get('position_expected')}"
-                    )
+                    try:
+                        self._select_option("dados.cargo", payload["position_expected"])
+                        has_changes = True
+                        change_logs.append(
+                            f"Cargo alterado: {payload.get('position_actual')} → {payload.get('position_expected')}"
+                        )
+                    except NotInAhgora as e:
+                        problems.append(f"Cargo {e}")
 
             if payload.get("admission_date_expected_norm") != payload.get(
                 "admission_date_actual_norm"
@@ -405,13 +421,17 @@ class AhgoraBrowser(BaseBrowser):
                     department_value = settings.EXCEPTIONS_AND_TYPOS.get(
                         payload["department_expected"], payload["department_expected"]
                     )
-                    self._set_autocomplete_select(
-                        "dados-departamento", department_value
-                    )
-                    has_changes = True
-                    change_logs.append(
-                        f"Departamento alterado: {payload.get('department_actual')} → {department_value}"
-                    )
+                    try:
+                        self._select_option("dados-departamento", department_value)
+                        has_changes = True
+                        change_logs.append(
+                            f"Departamento alterado: {payload.get('department_actual')} → {department_value}"
+                        )
+                    except NotInAhgora as e:
+                        problems.append(
+                            f"Departamento {e}. Se for um erro de digitação do Fiorilli, "
+                            "cadastre a correção em Configurações"
+                        )
 
             if (
                 payload.get("department_expected")
@@ -434,11 +454,10 @@ class AhgoraBrowser(BaseBrowser):
                             change_logs.append(
                                 f"Localização ajustada conforme o departamento: {payload.get('department_expected')}"
                             )
+                except NotInAhgora as e:
+                    problems.append(str(e))
                 except Exception as e:
-                    self._log(
-                        "WARNING",
-                        f"Não foi possível ajustar a localização automaticamente: {e}",
-                    )
+                    problems.append(f"Não foi possível ajustar a localização: {e}")
 
             if has_changes:
                 # Click Save
@@ -446,12 +465,19 @@ class AhgoraBrowser(BaseBrowser):
                 self.wait(self.DELAY * 8)
                 for change in change_logs:
                     self._log("INFO", change)
-                self._log("INFO", f"Funcionário atualizado: {name} ({employee_id})")
-            else:
+                self._log(
+                    "INFO",
+                    f"Funcionário atualizado: {name} ({employee_id})"
+                    if not problems
+                    else f"As demais mudanças de {name} ({employee_id}) foram salvas",
+                )
+            elif not problems:
                 self._log(
                     "INFO",
                     f"Nenhum campo mudou para {name} ({employee_id}), nada a salvar",
                 )
+            if problems:
+                raise RuntimeError("; ".join(problems))
         except Exception as e:
             self._log(
                 "ERROR",
@@ -603,96 +629,51 @@ class AhgoraBrowser(BaseBrowser):
             self._log("ERROR", f"Falha ao confirmar a importação de afastamentos: {e}")
             raise e
 
-    def _set_autocomplete_select(self, element_id: str, value: str) -> None:
-        """
-        Handles <select> elements that are transformed into ui-autocomplete inputs.
-        Directly setting the value via Javascript to bypass clear() errors on uneditable inputs.
-        """
-        try:
-            # Locate the select element to check if it has the option
-            script = f"""
-                var select = document.getElementById('{element_id}');
-                if (select) {{
-                    // Try to find exact or partial match in options
-                    var options = select.options;
-                    var matchFound = false;
-                    for (var i = 0; i < options.length; i++) {{
-                        if (options[i].text.trim().toUpperCase() === '{value.upper()}') {{
-                            select.selectedIndex = i;
-                            matchFound = true;
-                            break;
-                        }}
-                    }}
-                    if (!matchFound) {{
-                        for (var i = 0; i < options.length; i++) {{
-                            if (options[i].text.trim().toUpperCase().includes('{value.upper()}')) {{
-                                select.selectedIndex = i;
-                                break;
-                            }}
-                        }}
-                    }}
-                    // Trigger change event for jQuery/React listeners
-                    var event = new Event('change', {{ bubbles: true }});
-                    select.dispatchEvent(event);
-                    
-                    // Also attempt to update the visible sibling input if it's a combobox
-                    var siblingInput = select.nextElementSibling;
-                    if (siblingInput && siblingInput.tagName.toLowerCase() === 'input') {{
-                        siblingInput.value = '{value}';
-                        siblingInput.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                    }}
-                }}
+    def _select_option(self, element_id: str, value: str) -> str:
+        """Chooses the option of a form <select> (a ui-autocomplete combobox) that is the
+        value, as pick_option finds it, and returns its text. Raises NotInAhgora when
+        Ahgora has no such option, instead of leaving the old one as if it had changed."""
+        options = self.driver.execute_script(
+            "var select = document.getElementById(arguments[0]);"
+            "return select && select.options"
+            " ? Array.from(select.options, o => o.text.trim()) : null;",
+            element_id,
+        )
+        if options is None:
+            # A text field, not a <select>: typed, as when adding an employee
+            self.send_keys(element_id, value, By.ID, clear_first=True)
+            return value
+
+        index = pick_option(options, value)
+        if index is None:
+            raise NotInAhgora(f"'{value}' não existe no Ahgora")
+        self.driver.execute_script(
             """
-            self.driver.execute_script(script)
-            self.wait(1)
-        except Exception as e:
-            self._log("WARNING", f"Falha ao preencher o campo '{element_id}': {e}")
-            # Fallback to standard send keys without clear
-            self.send_keys(element_id, value, By.ID, clear_first=False)
+            var select = document.getElementById(arguments[0]);
+            select.selectedIndex = arguments[1];
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+            // The visible input of the combobox
+            var input = select.nextElementSibling;
+            if (input && input.tagName.toLowerCase() === 'input') {
+                input.value = select.options[arguments[1]].text;
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+            """,
+            element_id,
+            index,
+        )
+        self.wait(1)
+        return options[index]
 
     def _update_location_multiselect(self, department_name: str) -> bool:
         """
-        Interacts with the Bootstrap multiselect to update the 'Localização' field.
-        Uses the department_to_location.csv mapping if it exists.
-        Returns True if any checkbox was changed, False otherwise.
+        Checks in the 'Localização' field (a Bootstrap multiselect) exactly the locations
+        mapped to the department in department_to_location.csv. Returns whether anything
+        changed; raises, without changing anything, when it cannot.
         """
-        import csv
-
-        from app.core.settings import settings
-
-        csv_path = settings.DATA_DIR / "mappings" / "department_to_location.csv"
-
-        target_locations = []
-        if csv_path.exists():
-            try:
-                with open(csv_path, mode="r", encoding="latin1") as f:
-                    reader = csv.reader(f)
-                    for row in reader:
-                        if (
-                            len(row) >= 2
-                            and row[0].strip().upper()
-                            == department_name.strip().upper()
-                        ):
-                            val = row[1].strip()
-                            if val.startswith("[") and val.endswith("]"):
-                                import ast
-
-                                try:
-                                    target_locations = [
-                                        x.strip().upper() for x in ast.literal_eval(val)
-                                    ]
-                                except Exception:
-                                    target_locations = [val.upper()]
-                            else:
-                                target_locations = [
-                                    x.strip().upper() for x in val.split(";")
-                                ]
-                            break
-            except Exception as e:
-                self._log(
-                    "WARNING", f"Não foi possível ler o department_to_location.csv: {e}"
-                )
-
+        target_locations = load_department_locations().get(
+            department_name.strip().upper(), []
+        )
         if not target_locations:
             self._log(
                 "INFO",
@@ -715,50 +696,46 @@ class AhgoraBrowser(BaseBrowser):
                     max_tries=3,
                 )
             except Exception as e:
-                self._log("WARNING", f"Campo de localização não encontrado: {e}")
-                return False
+                raise RuntimeError(f"campo de localização não encontrado ({e})") from e
 
         self.wait(1)
 
-        script = """
-            var targetLocs = arguments[0];
-            var labels = document.querySelectorAll("ul.multiselect-container label.checkbox");
-            var changed = false;
-            
-            for (var i = 0; i < labels.length; i++) {
-                var labelText = (labels[i].textContent || labels[i].innerText).trim().toUpperCase();
-                var input = labels[i].querySelector("input[type='checkbox']");
-                var li = labels[i].closest('li');
-                
-                if (li && !li.classList.contains('filter') && !li.classList.contains('multiselect-all') && input) {
-                    var shouldBeChecked = targetLocs.some(loc => labelText === loc || labelText.includes(loc));
-                    if (shouldBeChecked && !input.checked) {
-                        input.click();
-                        changed = true;
-                    } else if (!shouldBeChecked && input.checked) {
-                        input.click();
-                        changed = true;
+        # The location checkboxes, in the same order for reading and for clicking
+        boxes = """
+            var boxes = [];
+            document.querySelectorAll("ul.multiselect-container label.checkbox").forEach(
+                function (label) {
+                    var li = label.closest('li');
+                    var input = label.querySelector("input[type='checkbox']");
+                    if (li && input && !li.classList.contains('filter')
+                            && !li.classList.contains('multiselect-all')) {
+                        boxes.push([label, input]);
                     }
-                }
-            }
-            return changed;
+                });
         """
-        changed = False
         try:
-            changed = self.driver.execute_script(script, target_locations)
-        except Exception as e:
-            self._log("WARNING", f"Falha ao marcar as localizações: {e}")
-
-        # Close the dropdown
-        try:
-            self.click_element(dropdown_btn_xpath, max_tries=2)
-        except Exception:
-            try:
-                self.click_element(
-                    "//button[contains(@class, 'multiselect dropdown-toggle')]",
-                    max_tries=2,
+            labels = self.driver.execute_script(
+                boxes
+                + "return boxes.map(b => [(b[0].textContent || b[0].innerText).trim(), b[1].checked]);"
+            )
+            clicks = plan_location_clicks(
+                [(text, bool(checked)) for text, checked in labels], target_locations
+            )
+            if clicks:
+                self.driver.execute_script(
+                    boxes + "arguments[0].forEach(i => boxes[i][1].click());", clicks
                 )
+        finally:
+            # Close the dropdown
+            try:
+                self.click_element(dropdown_btn_xpath, max_tries=2)
             except Exception:
-                pass
+                try:
+                    self.click_element(
+                        "//button[contains(@class, 'multiselect dropdown-toggle')]",
+                        max_tries=2,
+                    )
+                except Exception:
+                    pass
 
-        return changed
+        return bool(clicks)

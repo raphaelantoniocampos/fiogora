@@ -4,6 +4,7 @@ import threading
 from typing import Optional
 from uuid import UUID
 
+from app.core.settings import settings
 from app.core.task_registry import task_registry
 from app.domain.enums import (
     AutomationTaskStatus as TaskStatus,
@@ -16,8 +17,28 @@ from app.domain.enums import (
 )
 from app.infrastructure.automation.web.ahgora_browser import AhgoraBrowser
 from app.infrastructure.db.sqlalchemy_repo import SqlAlchemyRepo
+from app.services.ahgora_matching import load_department_locations
 
 logger = logging.getLogger(__name__)
+
+
+def _applied_locations(task_type: TaskType, payload: dict) -> list[str]:
+    """The locations the robot set in Ahgora (see AhgoraBrowser): when adding, the ones
+    mapped to the department; when updating, the planned change, if any."""
+    if task_type == TaskType.ADD_EMPLOYEE:
+        department = str(payload.get("department") or "").strip().upper()
+        return load_department_locations().get(department, [])
+    if task_type == TaskType.UPDATE_EMPLOYEE:
+        expected = payload.get("location_expected")
+        if (
+            isinstance(expected, list)
+            and expected
+            and settings.UPDATE_LOCATIONS
+            and str(payload.get("id", "")).zfill(6)
+            not in settings.IGNORE_LOCATION_CHANGE_IDS
+        ):
+            return expected
+    return []
 
 
 class TaskExecutionService:
@@ -512,7 +533,11 @@ class TaskExecutionService:
                 }
                 if task_type == TaskType.REMOVE_EMPLOYEE:
                     emp_data["dismissal_date"] = payload.get("dismissal_date")
+                locations = _applied_locations(task_type, payload)
+                if locations:
+                    emp_data["location"] = "|".join(locations)
 
+                # Only these fields are written: location and scale stay as they were
                 await self.repo.save_ahgora_employees_batch([emp_data])
                 logger.info(
                     f"Updated Ahgora DB state for employee ID: {emp_data['id']}"

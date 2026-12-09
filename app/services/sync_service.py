@@ -1,4 +1,3 @@
-import ast
 import asyncio
 import logging
 import re
@@ -27,6 +26,11 @@ from app.domain.enums import SyncStatus
 from app.infrastructure.automation.web.ahgora_browser import AhgoraBrowser
 from app.infrastructure.automation.web.fiorilli_browser import FiorilliBrowser
 from app.infrastructure.db.sqlalchemy_repo import SqlAlchemyRepo
+from app.services.ahgora_matching import (
+    load_department_locations,
+    parse_ahgora_locations,
+    same_locations,
+)
 
 FIORILLI_EMPLOYEES_COLUMNS = settings.FIORILLI_EMPLOYEES_COLUMNS
 AHGORA_EMPLOYEES_COLUMNS = settings.AHGORA_EMPLOYEES_COLUMNS
@@ -44,26 +48,6 @@ logger = logging.getLogger(__name__)
 # Errors that trying again cannot fix: wrong password ("Usuário ou senha ... inválido") or
 # missing credentials ("Credenciais do ... não configuradas")
 AUTH_ERROR_MARKERS = ("inválido", "invalido", "credenciais do", "credenciais não")
-
-
-def parse_ahgora_locations(val) -> list[str]:
-    """Locations of an Ahgora employee as saved in the database: a list literal
-    "['A', 'B']" or "A; B". Upper case and sorted."""
-    if not isinstance(val, str) or pd.isna(val):
-        return []
-    val = val.strip()
-    if val.startswith("[") and val.endswith("]"):
-        try:
-            locs = [x.strip().upper() for x in ast.literal_eval(val)]
-        except Exception:
-            locs = [val.upper()]
-    elif val:
-        locs = [x.strip().upper() for x in val.split(";")]
-    else:
-        locs = []
-
-    locs = [x for x in locs if x]
-    return sorted(locs)
 
 
 def _is_auth_error(message: Optional[str]) -> bool:
@@ -339,11 +323,14 @@ class SyncService:
             await self.repo.add_log(job_id, level, message)
 
     def _is_download_cached(
-        self, patterns: list[str], MAX_AGE_MINUTES: int = MAX_AGE_MINUTES
+        self,
+        patterns: list[str],
+        MAX_AGE_MINUTES: int = MAX_AGE_MINUTES,
+        not_before: Optional[datetime] = None,
     ) -> bool:
         """
         Check if files matching the given patterns exist in the downloads directory
-        and are newer than max_age_minutes.
+        and are newer than max_age_minutes (and than `not_before`, when given).
         Returns True ONLY if all required patterns have a matching valid file.
         """
         if not settings.USE_CACHED_FILES or not patterns:
@@ -375,7 +362,9 @@ class SyncService:
                     filename = file_path.name.lower()
                     if any(alt in filename for alt in alternatives):
                         mtime = datetime.fromtimestamp(file_path.stat().st_mtime)
-                        if (now - mtime).total_seconds() <= MAX_AGE_MINUTES * 60:
+                        if (now - mtime).total_seconds() <= MAX_AGE_MINUTES * 60 and (
+                            not_before is None or mtime > not_before
+                        ):
                             pattern_found = True
                             break
             if pattern_found:
@@ -404,14 +393,21 @@ class SyncService:
             company=None,
             patterns=None,
             max_retries=3,
+            not_before=None,
         ):
             if patterns and self._is_download_cached(patterns):
+                if self._is_download_cached(patterns, not_before=not_before):
+                    await self._log(
+                        job_id,
+                        "INFO",
+                        f"{description} ignorado: usando arquivos baixados há menos de {MAX_AGE_MINUTES} minutos",
+                    )
+                    return True
                 await self._log(
                     job_id,
                     "INFO",
-                    f"{description} ignorado: usando arquivos baixados há menos de {MAX_AGE_MINUTES} minutos",
+                    f"{description}: o arquivo guardado é de antes das últimas tarefas executadas no Ahgora, baixando de novo",
                 )
-                return True
 
             last_error = None
             for attempt in range(1, max_retries + 1):
@@ -471,6 +467,11 @@ class SyncService:
             raise last_error
 
         try:
+            # A cached Ahgora export from before the last employee task does not show what
+            # the task changed, and its changes would be found (and tasks created) again
+            async with self._db_lock:
+                last_ahgora_change = await self.repo.get_last_employee_task_at()
+
             if settings.HEADLESS_MODE:
                 await self._log(
                     job_id, "INFO", "Baixando os dados em paralelo (navegador oculto)"
@@ -506,6 +507,7 @@ class SyncService:
                         ahgora_password,
                         ahgora_company,
                         patterns=["funcionarios|ahgora_employees"],
+                        not_before=last_ahgora_change,
                     ),
                 )
             else:
@@ -542,6 +544,7 @@ class SyncService:
                     ahgora_password,
                     ahgora_company,
                     patterns=["funcionarios|ahgora_employees"],
+                    not_before=last_ahgora_change,
                 )
 
             # 5. Run analysis and create tasks
@@ -1092,40 +1095,8 @@ class SyncService:
                 )
                 change_conditions.append(condition)
 
-        # Check location
-        from app.core.settings import settings
-        import csv
-
-        csv_path = settings.DATA_DIR / "mappings" / "department_to_location.csv"
-        dept_to_loc = {}
-        if csv_path.exists():
-            try:
-                with open(csv_path, mode="r", encoding="latin1") as f:
-                    reader = csv.reader(f)
-                    for row in reader:
-                        if len(row) >= 2:
-                            dept = row[0].strip().upper()
-                            val = row[1].strip()
-                            if val.startswith("[") and val.endswith("]"):
-                                try:
-                                    target_locations = [
-                                        x.strip().upper() for x in ast.literal_eval(val)
-                                    ]
-                                except Exception:
-                                    target_locations = [val.upper()]
-                            elif val:
-                                target_locations = [
-                                    x.strip().upper() for x in val.split("|")
-                                ]
-                            else:
-                                target_locations = []
-
-                            target_locations = [x for x in target_locations if x]
-                            dept_to_loc[dept] = sorted(target_locations)
-            except Exception as e:
-                logger.warning(
-                    f"Could not read department_to_location.csv in sync_service: {e}"
-                )
+        # Check location: the same mapping and comparison as the robot that applies it
+        dept_to_loc = load_department_locations()
 
         if "location" in merged and dept_to_loc and settings.UPDATE_LOCATIONS:
             merged["location_expected"] = merged["department_expected"].apply(
@@ -1137,7 +1108,9 @@ class SyncService:
             location_condition = merged.apply(
                 lambda row: (
                     len(row["location_expected"]) > 0
-                    and row["location_expected"] != row["location_actual"]
+                    and not same_locations(
+                        row["location_expected"], row["location_actual"]
+                    )
                     and str(row["id"]).zfill(6)
                     not in settings.IGNORE_LOCATION_CHANGE_IDS
                 ),

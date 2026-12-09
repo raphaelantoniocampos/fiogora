@@ -13,8 +13,9 @@ from typing import Any, Callable, ClassVar, Optional
 import pandas as pd
 
 from app.core.settings import settings
+from app.services.ahgora_matching import parse_ahgora_locations
 from app.services.fuzzy_search import Match, SearchWord, find, search_words
-from app.services.sync_service import SyncService, parse_ahgora_locations
+from app.services.sync_service import SyncService
 
 FIORILLI_FILE = "fiorilli_employees.txt"
 FIORILLI_FIELDS = ("birth_date", "binding", "cost_center")
